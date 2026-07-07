@@ -291,6 +291,7 @@ export class DingTalkClient implements Channel {
           senderId: peerMsg.from,
           isGroup: true,
           userId: peerMsg.from,
+          senderType: 'bot',
         };
 
         try {
@@ -952,13 +953,6 @@ export class DingTalkClient implements Channel {
       // 私聊时缓存 conversationId → senderStaffId（发送回复时需要员工 staffId，senderId 是加密ID不能用）
       if (!isGroup && callback.senderStaffId) {
         this.privateSenderCache.set(callback.conversationId, callback.senderStaffId);
-      }
-
-      // 先发送"收到"消息，让用户知道机器人已接收
-      try {
-        await this.sendMessage(callback.conversationId, '👍 收到，正在处理...', isGroup, 'websocket');
-      } catch (error) {
-        this.logger(`Failed to send "received" message: ${error}`);
       }
 
       const context: ChannelMessageContext = {

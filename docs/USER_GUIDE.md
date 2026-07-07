@@ -163,6 +163,15 @@ claudetalk --setcc codefuse
 
 # 使用 CodeFuse CLI（带 --cc 参数）
 claudetalk --setcc codefuse-cc
+
+# 使用 CodeFuse CLI（带 --cx 参数）
+claudetalk --setcc codefuse-cx
+
+# 使用 CodeFuse CLI（带 --cf 参数）
+claudetalk --setcc codefuse-cf
+
+# 设置当前角色使用的模型
+claudetalk --setccmodel ling
 ```
 
 ### 5. 启动机器人
@@ -292,7 +301,7 @@ claudetalk --setup auto
 claudetalk --setup edit
 
 # 设置 Claude 引擎
-claudetalk --setcc <claude|codefuse|codefuse-cc>
+claudetalk --setcc <claude|codefuse|codefuse-cc|codefuse-cx|codefuse-cf>
 
 # 查看帮助
 claudetalk --help
@@ -333,7 +342,7 @@ claudetalk --setup --profile dev
       },
       "systemPrompt": "你是产品经理，负责需求分析",
       "subagentEnabled": true,
-      "subagentModel": "claude-haiku-4-5"
+      "ccModel": "claude-haiku-4-5"
     },
     "dev": {
       "channel": "feishu",
@@ -342,13 +351,16 @@ claudetalk --setup --profile dev
         "FEISHU_APP_SECRET": "yyy"
       },
       "systemPrompt": "你是全栈工程师，擅长代码实现",
-      "ccEngine": "codefuse-cc",
+      "ccEngine": "codefuse-cf",
+      "ccModel": "ling",
       "subagentEnabled": true,
-      "subagentModel": "claude-sonnet-4-5"
+      "botRequestSummaryEnabled": true
     }
   }
 }
 ```
+
+`botRequestSummaryEnabled` 开启后，仅 webhook 和应用机器人请求会要求回复先给出问题概要，再用 `====================` 分隔线隔开正文答案。
 
 启动所有角色：
 

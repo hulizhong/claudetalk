@@ -4,7 +4,8 @@
  */
 
 import { spawn } from 'child_process'
-import { existsSync, readFileSync, writeFileSync } from 'fs'
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
+import { tmpdir } from 'os'
 import { join } from 'path'
 import type { ChannelType, ClaudeTalkConfig } from '../types.js'
 import { createLogger, log } from './logger.js'
@@ -37,6 +38,15 @@ export const DEFAULT_REALTIME_OPTIONS: RealtimeOutputOptions = {
   showResult: false,
 }
 
+interface ConversationHistoryEntry {
+  role: 'user' | 'assistant'
+  content: string
+  timestamp: number
+}
+
+const MAX_CODEFUSE_HISTORY_MESSAGES = 12
+const MAX_CODEFUSE_HISTORY_CHARS = 12000
+
 export interface SessionEntry {
   sessionId: string
   lastActiveAt: number
@@ -47,6 +57,8 @@ export interface SessionEntry {
   channel: ChannelType
   /** 实时输出选项（可选，缺失时使用默认值） */
   realtimeOptions?: RealtimeOutputOptions
+  /** 非原生 session engine 的多轮上下文 */
+  history?: ConversationHistoryEntry[]
 }
 
 function parseSessionEntry(value: unknown, key: string): SessionEntry | null {
@@ -58,6 +70,9 @@ function parseSessionEntry(value: unknown, key: string): SessionEntry | null {
     // realtimeOptions 缺失时使用默认值
     if (!entry.realtimeOptions) {
       entry.realtimeOptions = { ...DEFAULT_REALTIME_OPTIONS }
+    }
+    if (!Array.isArray(entry.history)) {
+      entry.history = []
     }
     return entry
   }
@@ -192,6 +207,7 @@ export function updateRealtimeOptions(
       subagentEnabled: false,
       channel: channel ?? 'dingtalk',
       realtimeOptions: newOptions,
+      history: [],
     })
   }
   saveSessionMap(workDir, sessionMap)
@@ -332,13 +348,14 @@ function parseAgentMdFile(workDir: string, profileName: string): {
 function buildAgentJson(profileName: string, config: ClaudeTalkConfig, workDir: string): string | null {
   // 优先读取 .claude/agents/{profileName}.md
   const agentMd = parseAgentMdFile(workDir, profileName)
+  const model = agentMd?.model || config.ccModel || config.subagentModel
 
   const agentDef: Record<string, unknown> = agentMd
     ? {
         // 使用 agent.md 中的字段
         description: agentMd.description || `${profileName} 角色助手`,
         prompt: agentMd.prompt || `你是 ${profileName} 角色，负责相关工作。`,
-        ...(agentMd.model ? { model: agentMd.model } : {}),
+        ...(model ? { model } : {}),
         ...(agentMd.tools?.length ? { tools: agentMd.tools } : {}),
         ...(agentMd.disallowedTools?.length ? { disallowedTools: agentMd.disallowedTools } : {}),
       }
@@ -348,7 +365,7 @@ function buildAgentJson(profileName: string, config: ClaudeTalkConfig, workDir: 
           ? `${profileName} 角色助手。${config.systemPrompt}`
           : `${profileName} 角色助手，负责相关工作。`,
         prompt: config.systemPrompt || `你是 ${profileName} 角色，负责相关工作。`,
-        ...(config.subagentModel ? { model: config.subagentModel } : {}),
+        ...(model ? { model } : {}),
         ...(config.subagentPermissions?.allow?.length ? { tools: config.subagentPermissions.allow } : {}),
         ...(config.subagentPermissions?.deny?.length ? { disallowedTools: config.subagentPermissions.deny } : {}),
       }
@@ -360,7 +377,161 @@ function buildAgentJson(profileName: string, config: ClaudeTalkConfig, workDir: 
   }
 }
 
+function buildPlainAgentPrompt(
+  profileName: string,
+  config: ClaudeTalkConfig,
+  workDir: string,
+  preferAgentFile: boolean
+): string | null {
+  const agentMd = preferAgentFile ? parseAgentMdFile(workDir, profileName) : null
+  const prompt = agentMd?.prompt || config.systemPrompt
+  if (!prompt) return null
+
+  const lines = [
+    `You are the "${profileName}" agent for this ClaudeTalk profile.`,
+    'Follow this role instruction for the current and subsequent tasks in this conversation:',
+    '',
+    prompt,
+  ]
+
+  if (agentMd?.description) {
+    lines.splice(1, 0, `Description: ${agentMd.description}`)
+  }
+  if (agentMd?.tools?.length) {
+    lines.push('', `Preferred tools: ${agentMd.tools.join(', ')}`)
+  }
+  if (agentMd?.disallowedTools?.length) {
+    lines.push('', `Disallowed tools: ${agentMd.disallowedTools.join(', ')}`)
+  }
+
+  return lines.join('\n')
+}
+
+function resolveCodefuseModel(
+  profileName: string | undefined,
+  config: ClaudeTalkConfig | null,
+  workDir: string,
+  preferAgentFile: boolean
+): string | undefined {
+  if (!config) return undefined
+  if (profileName && preferAgentFile) {
+    const agentMd = parseAgentMdFile(workDir, profileName)
+    if (agentMd?.model?.trim()) {
+      return agentMd.model.trim()
+    }
+  }
+  if (typeof config.ccModel === 'string' && config.ccModel.trim()) {
+    return config.ccModel.trim()
+  }
+  return config.subagentModel?.trim() || undefined
+}
+
+function buildConversationHistoryPrompt(history?: ConversationHistoryEntry[]): string | null {
+  if (!history?.length) return null
+
+  const selected = history.slice(-MAX_CODEFUSE_HISTORY_MESSAGES)
+  const lines: string[] = []
+  let totalChars = 0
+
+  for (const item of selected.reverse()) {
+    const content = item.content.trim()
+    if (!content) continue
+    const label = item.role === 'user' ? 'User' : 'Assistant'
+    const line = `${label}: ${content}`
+    totalChars += line.length
+    if (totalChars > MAX_CODEFUSE_HISTORY_CHARS) break
+    lines.unshift(line)
+  }
+
+  if (!lines.length) return null
+  return [
+    'Conversation history for this ClaudeTalk session:',
+    lines.join('\n\n'),
+    'Continue from this history. Do not repeat prior answers unless the user asks.',
+  ].join('\n')
+}
+
+function appendConversationHistory(
+  entry: SessionEntry | undefined,
+  userMessage: string,
+  assistantMessage: string
+): ConversationHistoryEntry[] {
+  const now = Date.now()
+  const history = [
+    ...(entry?.history ?? []),
+    { role: 'user' as const, content: userMessage, timestamp: now },
+    { role: 'assistant' as const, content: assistantMessage, timestamp: now },
+  ].filter(item => item.content.trim())
+
+  return history.slice(-MAX_CODEFUSE_HISTORY_MESSAGES)
+}
+
+function extractCodexAgentsConfig(workDir: string): string | null {
+  const configPath = join(workDir, '.codex', 'config.toml')
+  if (!existsSync(configPath)) return null
+
+  try {
+    const content = readFileSync(configPath, 'utf-8')
+    if (!/\bagents?\b/i.test(content)) return null
+
+    const lines = content.split(/\r?\n/)
+    const selected: string[] = []
+    let inAgentsSection = false
+
+    for (const line of lines) {
+      const trimmed = line.trim()
+      const sectionMatch = trimmed.match(/^\[+([^\]]+)\]+$/)
+      if (sectionMatch) {
+        const sectionName = sectionMatch[1].trim().toLowerCase()
+        inAgentsSection = sectionName === 'agents' || sectionName.startsWith('agents.')
+      }
+
+      if (inAgentsSection || /\bagents?\b/i.test(trimmed)) {
+        selected.push(line)
+      }
+    }
+
+    const excerpt = (selected.length ? selected : lines)
+      .join('\n')
+      .trim()
+      .slice(0, 6000)
+
+    return excerpt || null
+  } catch (error) {
+    log(`[codex-agents] Failed to read ${configPath}: ${error}`)
+    return null
+  }
+}
+
+function buildCodexAgentsPromptPrefix(workDir: string): string | null {
+  const agentsConfig = extractCodexAgentsConfig(workDir)
+  if (!agentsConfig) return null
+
+  return [
+    'Codex agent orchestration instruction:',
+    'The current project defines Codex agents in .codex/config.toml. Use these configured agents when the task can be usefully split.',
+    'Spawn/delegate concrete subtasks to the most suitable configured agents, wait for their results, and synthesize a final answer.',
+    'Do not invent agents outside the project configuration unless no configured agent fits.',
+    '',
+    '.codex/config.toml agents excerpt:',
+    '```toml',
+    agentsConfig,
+    '```',
+  ].join('\n')
+}
+
 // ========== Claude CLI 调用 ==========
+
+function quoteCommandArg(arg: string): string {
+  if (/^[A-Za-z0-9_./:=+-]+$/.test(arg)) return arg
+  return `'${arg.replace(/'/g, "'\\''")}'`
+}
+
+function formatCommandForLog(command: string, args: string[], prompt: string): string {
+  const promptPlaceholder = `<prompt:${prompt.length} chars>`
+  const displayArgs = args.map(arg => arg === prompt ? promptPlaceholder : arg)
+  return [command, ...displayArgs].map(quoteCommandArg).join(' ')
+}
 
 interface ClaudeResponse {
   type: string
@@ -421,16 +592,35 @@ export async function callClaude(options: CallClaudeOptions): Promise<string> {
   const ccEngine = currentConfig?.ccEngine ?? 'claude'
 
   // 根据 ccEngine 决定使用的命令和参数
-  // codefuse 和 codefuse-cc 都使用 cfuse 命令
-  const isCodefuse = ccEngine === 'codefuse' || ccEngine === 'codefuse-cc'
+  // codefuse 系列都使用 cfuse 命令
+  const isCodefuse = ccEngine === 'codefuse' || ccEngine === 'codefuse-cc' || ccEngine === 'codefuse-cx' || ccEngine === 'codefuse-cf'
   const ccCommand = isCodefuse ? 'cfuse' : 'claude'
-  // 只有 codefuse-cc 需要在 args 最前面加 --cc
+  // codefuse-cc / codefuse-cx / codefuse-cf 需要在 args 最前面加对应模式参数
   const needsCcFlag = ccEngine === 'codefuse-cc'
-  const args = needsCcFlag
-    ? ['--cc', '-p', '--output-format', 'stream-json', '--dangerously-skip-permissions', '--verbose']
+  const needsCxFlag = ccEngine === 'codefuse-cx'
+  const needsCfFlag = ccEngine === 'codefuse-cf'
+  const ccModel = isCodefuse ? resolveCodefuseModel(profile, currentConfig, workDir, currentSubagentEnabled) : undefined
+  if (needsCxFlag && ccModel) {
+    logger(`[claude] ccEngine=${ccEngine} ignores ccModel=${ccModel}; configure Codex model via ~/.codefuse/engine/codex/default-model.json`)
+  }
+  const cxLastMessageFile = needsCxFlag
+    ? join(tmpdir(), `claudetalk-cx-last-message-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`)
+    : undefined
+  const args = needsCxFlag
+    ? ['--cx', 'exec', '--output-last-message', cxLastMessageFile as string, '--dangerously-bypass-approvals-and-sandbox']
+    : isCodefuse
+    ? [
+        ...(needsCcFlag ? ['--cc'] : []),
+        ...(needsCfFlag ? ['--cf'] : []),
+        ...(ccModel ? ['-m', ccModel] : []),
+        '--output-format',
+        'stream-json',
+        ...(needsCcFlag ? ['--verbose'] : []),
+        '-y',
+      ]
     : ['-p', '--output-format', 'stream-json', '--dangerously-skip-permissions', '--verbose']
 
-  if (existingSessionId && existingEntry) {
+  if (!isCodefuse && existingSessionId && existingEntry) {
     // 配置变化时清除旧 session，重建
     if (existingEntry.subagentEnabled !== currentSubagentEnabled) {
       logger(`[session] Config changed: subagentEnabled ${existingEntry.subagentEnabled} -> ${currentSubagentEnabled}, clearing old session`)
@@ -445,7 +635,7 @@ export async function callClaude(options: CallClaudeOptions): Promise<string> {
       if (agentJson) args.push('--agents', agentJson)
     }
     args.push('--resume', existingSessionId)
-  } else {
+  } else if (!isCodefuse) {
     if (profile && currentSubagentEnabled && currentConfig) {
       const agentJson = buildAgentJson(profile, currentConfig, workDir)
       if (agentJson) args.push('--agents', agentJson)
@@ -454,10 +644,52 @@ export async function callClaude(options: CallClaudeOptions): Promise<string> {
     }
   }
 
-  if (existingSessionId) {
+  if (isCodefuse && existingEntry?.history?.length) {
+    logger(`[claude] ccEngine=${ccEngine} reusing ClaudeTalk conversation history (${existingEntry.history.length} messages)`)
+  }
+
+  if (existingSessionId && !isCodefuse) {
     logger(`[claude] Resuming session: conversationId=${conversationId}, ccEngine=${ccEngine}, ccCommand=${ccCommand}`)
   } else {
     logger(`[claude] New session: conversationId=${conversationId}, ccEngine=${ccEngine}, ccCommand=${ccCommand}, subagentEnabled=${currentSubagentEnabled}`)
+  }
+
+  // 优先使用加工后的消息（包含历史消息和角色信息），否则使用原始消息
+  const baseMessage = processedMessage ?? message
+  let actualMessage =
+    profile && currentSubagentEnabled
+      ? `Use the ${profile} agent to handle this: ${baseMessage}`
+      : baseMessage
+
+  if (isCodefuse) {
+    const promptParts: string[] = []
+    if (profile && currentConfig) {
+      const agentPrompt = buildPlainAgentPrompt(profile, currentConfig, workDir, currentSubagentEnabled)
+      if (agentPrompt) {
+        promptParts.push(agentPrompt)
+      }
+    }
+
+    const historyPrompt = buildConversationHistoryPrompt(existingEntry?.history)
+    if (historyPrompt) {
+      promptParts.push(historyPrompt)
+    }
+
+    promptParts.push(`User task:\n${baseMessage}`)
+    actualMessage = promptParts.join('\n\n')
+  }
+
+  if (needsCxFlag) {
+    const codexAgentsPrompt = buildCodexAgentsPromptPrefix(workDir)
+    if (codexAgentsPrompt) {
+      actualMessage = `${codexAgentsPrompt}\n\nClaudeTalk request:\n${actualMessage}`
+    }
+  }
+
+  if (needsCxFlag) {
+    args.push(actualMessage)
+  } else if (isCodefuse) {
+    args.push('-p', actualMessage)
   }
 
   return new Promise((resolve, reject) => {
@@ -481,6 +713,7 @@ export async function callClaude(options: CallClaudeOptions): Promise<string> {
     child.stdout.on('data', (data: Buffer) => {
       const chunk = data.toString()
       stdout += chunk
+      if (needsCxFlag) return
       lineBuffer += chunk
 
       // 按换行符分割，处理完整的行
@@ -565,25 +798,30 @@ export async function callClaude(options: CallClaudeOptions): Promise<string> {
     })
     child.stderr.on('data', (data: Buffer) => { stderr += data.toString() })
 
-    // 优先使用加工后的消息（包含历史消息和角色信息），否则使用原始消息
-    const baseMessage = processedMessage ?? message
-    const actualMessage =
-      profile && currentSubagentEnabled
-        ? `Use the ${profile} agent to handle this: ${baseMessage}`
-        : baseMessage
-
     // 打印完整 prompt，便于调试
+    logger(`[claude] Launch command: ${formatCommandForLog(ccCommand, args, actualMessage)}`)
     logger(`[claude] ===== Full Prompt =====`)
     logger(`[claude] args: ${JSON.stringify(args)}`)
     logger(`[claude] prompt (${actualMessage.length} chars):\n${actualMessage}`)
     logger(`[claude] ========================`)
 
-    child.stdin.write(actualMessage)
+    if (!isCodefuse) {
+      child.stdin.write(actualMessage)
+    }
     child.stdin.end()
 
     child.on('close', (code: number | null) => {
+      const cleanupCxLastMessageFile = () => {
+        if (!cxLastMessageFile || !existsSync(cxLastMessageFile)) return
+        try {
+          unlinkSync(cxLastMessageFile)
+        } catch (error) {
+          logger(`[claude] Failed to remove Codex last-message file ${cxLastMessageFile}: ${error}`)
+        }
+      }
 
       if (code !== 0) {
+        cleanupCxLastMessageFile()
         const isSessionInvalid =
           stderr.includes('No conversation found') ||
           stderr.includes('session ID') ||
@@ -613,11 +851,91 @@ export async function callClaude(options: CallClaudeOptions): Promise<string> {
       }
 
       try {
+        if (needsCxFlag) {
+          if (!cxLastMessageFile || !existsSync(cxLastMessageFile)) {
+            reject(new Error(`Codex did not write last message file. stdout: ${stdout || '(empty)'}, stderr: ${stderr || '(empty)'}`))
+            return
+          }
+
+          const messageText = readFileSync(cxLastMessageFile, 'utf-8').trim()
+          cleanupCxLastMessageFile()
+          if (!messageText) {
+            reject(new Error(`Codex last message is empty. stdout: ${stdout || '(empty)'}, stderr: ${stderr || '(empty)'}`))
+            return
+          }
+
+          logger(`[claude] Done: ccEngine=${ccEngine}, lastMessageFile=${cxLastMessageFile}, chars=${messageText.length}`)
+          const existingRealtimeOptions = existingEntry?.realtimeOptions ?? options.realtimeOptions ?? DEFAULT_REALTIME_OPTIONS
+          sessionMap.set(sessionKey, {
+            sessionId: existingSessionId || '',
+            lastActiveAt: Date.now(),
+            isGroup,
+            conversationId,
+            userId,
+            subagentEnabled: currentSubagentEnabled,
+            channel,
+            realtimeOptions: existingRealtimeOptions,
+            history: appendConversationHistory(existingEntry, baseMessage, messageText),
+          })
+          saveSessionMap(workDir, sessionMap)
+          resolve(messageText)
+          return
+        }
+
         const lines = stdout.trim().split('\n')
-        const lastJsonLine = lines.filter(line => line.startsWith('{')).pop()
+        const jsonLines = lines.filter(line => line.startsWith('{'))
+        const lastJsonLine = jsonLines.at(-1)
         if (!lastJsonLine) {
           resolve(stdout.trim())
           return
+        }
+
+        if (isCodefuse) {
+          const contentParts: string[] = []
+          let errorMessage = ''
+          for (const line of jsonLines) {
+            try {
+              const parsed = JSON.parse(line) as { type?: string; content?: unknown; message?: unknown; error?: unknown }
+              if (parsed.type === 'content' && typeof parsed.content === 'string') {
+                contentParts.push(parsed.content)
+              }
+              if ((parsed.type === 'error' || parsed.error) && !errorMessage) {
+                errorMessage = typeof parsed.message === 'string'
+                  ? parsed.message
+                  : typeof parsed.error === 'string'
+                    ? parsed.error
+                    : JSON.stringify(parsed)
+              }
+            } catch {
+              // Ignore malformed JSONL records here; raw fallback below covers fully unparseable output.
+            }
+          }
+
+          if (errorMessage) {
+            reject(new Error(`CodeFuse error: ${errorMessage}`))
+            return
+          }
+
+          if (contentParts.length > 0) {
+            const messageText = contentParts.join('')
+            logger(`[claude] Done: ccEngine=${ccEngine}, contentEvents=${contentParts.length}`)
+            logger(`[claude] lastJsonLine=${lastJsonLine}`)
+            const existingRealtimeOptions = existingEntry?.realtimeOptions ?? options.realtimeOptions ?? DEFAULT_REALTIME_OPTIONS
+            sessionMap.set(sessionKey, {
+              sessionId: existingSessionId || '',
+              lastActiveAt: Date.now(),
+              isGroup,
+              conversationId,
+              userId,
+              subagentEnabled: currentSubagentEnabled,
+              channel,
+              realtimeOptions: existingRealtimeOptions,
+              history: appendConversationHistory(existingEntry, baseMessage, messageText),
+            })
+            saveSessionMap(workDir, sessionMap)
+            resolve(messageText)
+            return
+          }
         }
 
         const response = JSON.parse(lastJsonLine) as ClaudeResponse
@@ -654,7 +972,9 @@ export async function callClaude(options: CallClaudeOptions): Promise<string> {
           const lastMessage = response.message ?? response.result
           const messageText = typeof lastMessage === 'string'
             ? lastMessage
-            : JSON.stringify(lastMessage)
+            : lastMessage === undefined
+              ? ''
+              : JSON.stringify(lastMessage)
           resolve(messageText)
         } else {
           // 已发送过 result，返回空字符串（不发送最后一行）
@@ -664,6 +984,8 @@ export async function callClaude(options: CallClaudeOptions): Promise<string> {
       } catch (parseError) {
         logger(`[claude] Failed to parse JSON, returning raw output: ${parseError}`)
         resolve(stdout.trim())
+      } finally {
+        cleanupCxLastMessageFile()
       }
     })
 

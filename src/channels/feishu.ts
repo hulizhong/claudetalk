@@ -252,6 +252,7 @@ export class FeishuClient implements Channel {
           isGroup: true,
           userId: peerMsg.from,
           processedMessage: undefined,
+          senderType: 'bot',
         };
 
         try {
@@ -928,6 +929,7 @@ export class FeishuClient implements Channel {
         isGroup,
         userId: senderId,
         processedMessage: contextMessage,
+        senderType: /^(app|bot)$/i.test(sender?.sender_type || '') ? 'bot' : 'user',
       };
       try {
         await this.channelMessageHandler(context, finalMessageText);

@@ -16,6 +16,16 @@ export interface StartBotOptions {
 // 内置指令列表
 const RESET_COMMANDS = new Set(['新会话', '清空记忆', '/new', '/reset'])
 const HELP_COMMANDS = new Set(['/help', '帮助'])
+const AGENT_START_ACK = '👍 收到，正在处理...'
+const BOT_REQUEST_RESPONSE_FORMAT_INSTRUCTION = [
+  '',
+  '---',
+  '',
+  '输出格式要求：',
+  '1. 先用“问题概要：”开头，简要概括本次请求要解决的问题。',
+  '2. 然后输出一行仅包含 20 个等号的醒目分隔线：====================。',
+  '3. 分隔线后再给出完整答案。',
+].join('\n')
 
 const HELP_TEXT = [
   '🤖 **ClaudeTalk 指令帮助**',
@@ -40,6 +50,14 @@ function parseSlashCommand(message: string): { command: string; arg: string } | 
   const match = message.match(/^\/(\w+)(?:\s+(.*))?$/)
   if (!match) return null
   return { command: match[1].toLowerCase(), arg: (match[2] ?? '').trim() }
+}
+
+function shouldUseBotRequestResponseFormat(context: ChannelMessageContext, config: ClaudeTalkConfig): boolean {
+  return config.botRequestSummaryEnabled === true && (context.source === 'webhook' || context.senderType === 'bot')
+}
+
+function appendBotRequestResponseFormatInstruction(content: string): string {
+  return `${content.trimEnd()}${BOT_REQUEST_RESPONSE_FORMAT_INSTRUCTION}`
 }
 
 /**
@@ -187,21 +205,33 @@ export async function startBot(options: StartBotOptions): Promise<void> {
 
     // 调用 Claude Code CLI 处理消息
     try {
+      await channel.sendMessage(context.conversationId, AGENT_START_ACK, context.isGroup, context.source).catch((err) => {
+        logger(`[onMessage] Failed to send start ack: ${err}`)
+      })
+
       // 用于跟踪已发送的进度消息，避免重复发送相同内容
       let lastSentMessage = ''
 
       // 获取当前会话的实时输出选项
       const realtimeOptions = getRealtimeOptions(context.conversationId, workDir, profile, channelType)
 
+      const shouldFormatBotRequest = shouldUseBotRequestResponseFormat(context, config)
+      const agentMessage = shouldFormatBotRequest
+        ? appendBotRequestResponseFormatInstruction(message)
+        : message
+      const agentProcessedMessage = shouldFormatBotRequest && context.processedMessage
+        ? appendBotRequestResponseFormatInstruction(context.processedMessage)
+        : context.processedMessage
+
       const replyText = await callClaude({
-        message,
+        message: agentMessage,
         conversationId: context.conversationId,
         workDir,
         isGroup: context.isGroup,
         userId: context.userId,
         profile,
         channel: channelType,
-        processedMessage: context.processedMessage,
+        processedMessage: agentProcessedMessage,
         realtimeOptions,
         onProgress: (progressMessage: string) => {
           // 避免发送重复内容
@@ -215,7 +245,7 @@ export async function startBot(options: StartBotOptions): Promise<void> {
           }
         },
       })
-      logger(`[onMessage] Claude reply (first 200 chars): "${replyText.substring(0, 200)}"`)
+      logger(`[onMessage] Claude reply (first 200 chars): "${(replyText || '').substring(0, 200)}"`)
       // 如果 replyText 非空，则发送（表示已发送过 result 类型的 message）
       if (replyText) {
         await channel.sendMessage(context.conversationId, replyText, context.isGroup, context.source)

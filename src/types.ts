@@ -292,6 +292,9 @@ export type ChannelType = string
 /** 消息来源通道 */
 export type MessageSource = 'websocket' | 'webhook'
 
+/** 消息发送者类型 */
+export type MessageSenderType = 'user' | 'bot'
+
 /** 跨 Channel 统一的消息上下文 */
 export interface ChannelMessageContext {
   /** 会话 ID（钉钉 conversationId / Discord channelId） */
@@ -306,6 +309,8 @@ export interface ChannelMessageContext {
   processedMessage?: string
   /** 消息来源通道，用于路由响应到正确的输出通道 */
   source?: MessageSource
+  /** 发送者类型，用于区分真实用户和应用机器人 */
+  senderType?: MessageSenderType
 }
 
 /** Channel 统一接口，钉钉和 Discord 各自完整实现 */
@@ -423,12 +428,16 @@ export interface ProfileConfig {
   webhook?: WebhookConfig
   /** 角色系统提示词 */
   systemPrompt?: string
-  /** Claude 引擎: claude | codefuse | codefuse-cc */
-  ccEngine?: 'claude' | 'codefuse' | 'codefuse-cc'
+  /** Claude 引擎: claude | codefuse | codefuse-cc | codefuse-cx | codefuse-cf */
+  ccEngine?: 'claude' | 'codefuse' | 'codefuse-cc' | 'codefuse-cx' | 'codefuse-cf'
+  /** Agent/引擎使用的模型，适用于 claude SubAgent 和 codefuse 系列 */
+  ccModel?: string
   /** 是否启用 SubAgent */
   subagentEnabled?: boolean
-  /** SubAgent 使用的模型 */
+  /** 旧配置兼容：SubAgent 使用的模型；新配置请使用 ccModel */
   subagentModel?: string
+  /** webhook/应用机器人请求是否要求先输出问题概要和醒目分隔线 */
+  botRequestSummaryEnabled?: boolean
   /** SubAgent 权限配置 */
   subagentPermissions?: {
     allow?: string[]

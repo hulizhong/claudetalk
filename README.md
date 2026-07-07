@@ -53,6 +53,10 @@ claudetalk --setup
 claudetalk --setcc claude
 claudetalk --setcc codefuse
 claudetalk --setcc codefuse-cc
+claudetalk --setcc codefuse-cx
+claudetalk --setcc codefuse-cf
+# 设置当前角色使用的模型
+claudetalk --setccmodel ling
 ```
 
 如果不指定 `--profile`，会自动创建名为 `default` 的默认角色。也可以手动指定角色名：
@@ -200,11 +204,15 @@ ClaudeTalk 支持多种消息通道，选择你需要的通道进行配置：
         "FEISHU_APP_SECRET": "Dev 机器人 App Secret"
       },
       "systemPrompt": "你是全栈工程师，擅长 SQL 编写和架构设计",
-      "ccEngine": "codefuse-cc"
+      "ccEngine": "codefuse-cf",
+      "ccModel": "ling",
+      "botRequestSummaryEnabled": true
     }
   }
 }
 ```
+
+`botRequestSummaryEnabled` 为可选项。开启后，仅 webhook 和应用机器人请求会要求回复先输出 `问题概要：...`，再输出 `====================` 分隔线，最后给出完整答案；普通用户消息不受影响。
 
 **启动方式**：
 
@@ -284,7 +292,7 @@ ClaudeTalk 支持接收图片消息并传递给 Claude 进行分析。不同 Cha
 ✅ SubAgent 文件已创建: ./.claude/agents/pm.md
 ```
 
-配置后，`.claudetalk.json` 中会增加 SubAgent 相关字段：
+配置后，`.claudetalk.json` 中会增加 SubAgent 相关字段；模型统一使用 `ccModel`：
 
 ```json
 {
@@ -297,7 +305,7 @@ ClaudeTalk 支持接收图片消息并传递给 Claude 进行分析。不同 Cha
       },
       "systemPrompt": "你是产品经理，负责需求分析和文档编写",
       "subagentEnabled": true,
-      "subagentModel": "claude-sonnet-4-5"
+      "ccModel": "claude-sonnet-4-5"
     }
   }
 }
@@ -392,7 +400,7 @@ SubAgent 配置文件遵循 Claude Code 标准目录：
       },
       "systemPrompt": "你是产品经理，负责需求分析",
       "subagentEnabled": true,
-      "subagentModel": "claude-sonnet-4-5"
+      "ccModel": "claude-sonnet-4-5"
     },
     "dev": {
       "channel": "feishu",

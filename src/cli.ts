@@ -255,28 +255,28 @@ async function autoSetup(workDir: string): Promise<void> {
     const enableSubagentInput = await promptInput('是否配置 SubAgent？(Y/n): ')
     const enableSubagent = enableSubagentInput.toLowerCase() !== 'n'
 
-    let subagentModel: string | undefined
+    let ccModel: string | undefined
     if (enableSubagent) {
       console.log('')
-      console.log('  📦 模型选择（直接回车使用 Claude Code 默认模型）：')
+      console.log('  📦 模型选择（直接回车使用引擎默认模型）：')
       console.log('     1. claude-opus-4-5    - 最强推理（较慢，费用高）')
       console.log('     2. claude-sonnet-4-5  - 均衡性能（推荐）')
       console.log('     3. claude-haiku-4-5   - 速度最快（费用低）')
       console.log('     4. 手动输入其他模型名称')
       const modelChoice = await promptInput('  请输入选项 (1-4，直接回车使用默认): ')
       switch (modelChoice.trim()) {
-        case '1': subagentModel = 'claude-opus-4-5'; break
-        case '2': subagentModel = 'claude-sonnet-4-5'; break
-        case '3': subagentModel = 'claude-haiku-4-5'; break
+        case '1': ccModel = 'claude-opus-4-5'; break
+        case '2': ccModel = 'claude-sonnet-4-5'; break
+        case '3': ccModel = 'claude-haiku-4-5'; break
         case '4': {
           const customModel = await promptInput('  请输入模型名称: ')
-          subagentModel = customModel.trim() || undefined
+          ccModel = customModel.trim() || undefined
           break
         }
       }
 
       // 自动创建 SubAgent 文件
-      await createSubagentFile(profileName, workDir, systemPrompt, subagentModel)
+      await createSubagentFile(profileName, workDir, systemPrompt, ccModel)
     }
 
     // 4.6 保存配置
@@ -285,7 +285,7 @@ async function autoSetup(workDir: string): Promise<void> {
       [channelType]: channelConfig,
       ...(systemPrompt ? { systemPrompt } : {}),
       ...(enableSubagent ? { subagentEnabled: true } : {}),
-      ...(subagentModel ? { subagentModel } : {}),
+      ...(ccModel ? { ccModel } : {}),
     }
 
     updatedConfig.profiles![profileName] = profileConfig
@@ -594,37 +594,52 @@ async function interactiveSetup(workDir: string, profile?: string): Promise<void
   const enableSubagentInput = await promptInput('是否配置 SubAgent？(Y/n): ')
   const enableSubagent = enableSubagentInput.toLowerCase() !== 'n'
 
-  let subagentModel: string | undefined
+  let ccModel: string | undefined
   if (enableSubagent) {
     console.log('')
-    console.log('  📦 模型选择（直接回车使用 Claude Code 默认模型）：')
+    console.log('  📦 模型选择（直接回车使用引擎默认模型）：')
     console.log('     1. claude-opus-4-5    - 最强推理（较慢，费用高）')
     console.log('     2. claude-sonnet-4-5  - 均衡性能（推荐）')
     console.log('     3. claude-haiku-4-5   - 速度最快（费用低）')
     console.log('     4. 手动输入其他模型名称')
     const modelChoice = await promptInput('  请输入选项 (1-4，直接回车使用默认): ')
     switch (modelChoice.trim()) {
-      case '1': subagentModel = 'claude-opus-4-5'; break
-      case '2': subagentModel = 'claude-sonnet-4-5'; break
-      case '3': subagentModel = 'claude-haiku-4-5'; break
+      case '1': ccModel = 'claude-opus-4-5'; break
+      case '2': ccModel = 'claude-sonnet-4-5'; break
+      case '3': ccModel = 'claude-haiku-4-5'; break
       case '4': {
         const customModel = await promptInput('  请输入模型名称: ')
-        subagentModel = customModel.trim() || undefined
+        ccModel = customModel.trim() || undefined
         break
       }
     }
 
     // 自动创建 SubAgent 文件
-    await createSubagentFile(resolvedProfile, workDir, systemPrompt, subagentModel)
+    await createSubagentFile(resolvedProfile, workDir, systemPrompt, ccModel)
   }
 
-  // 5. 保存配置
+  // 5. Bot 请求输出格式
+  console.log('')
+  console.log('🧾 Webhook/应用机器人请求输出格式（可选）')
+  console.log('   开启后，这类请求的回复会先输出问题概要，再用醒目分隔线隔开正文答案。')
+  const existingBotRequestSummaryEnabled = existingProfile?.botRequestSummaryEnabled ?? false
+  const botRequestSummaryInput = await promptInput(
+    existingBotRequestSummaryEnabled
+      ? '是否保持开启问题概要格式？(Y/n): '
+      : '是否开启问题概要格式？(y/N): '
+  )
+  const botRequestSummaryEnabled = existingBotRequestSummaryEnabled
+    ? botRequestSummaryInput.toLowerCase() !== 'n'
+    : botRequestSummaryInput.toLowerCase() === 'y'
+
+  // 6. 保存配置
   const profileConfig: ProfileConfig = {
     channel: channelType,
     [channelType]: channelConfig,
     ...(systemPrompt ? { systemPrompt } : {}),
     ...(enableSubagent ? { subagentEnabled: true } : {}),
-    ...(subagentModel ? { subagentModel } : {}),
+    ...(ccModel ? { ccModel } : {}),
+    ...(botRequestSummaryEnabled ? { botRequestSummaryEnabled: true } : {}),
     ...(webhookConfig ? { webhook: webhookConfig } : {}),
   }
 
@@ -687,6 +702,19 @@ function parseSetccArg(): { profile?: string; engine?: string } {
   return { profile, engine }
 }
 
+function parseSetccModelArg(): { profile?: string; model?: string } {
+  const modelIndex = process.argv.indexOf('--setccmodel')
+  if (modelIndex === -1) return {}
+
+  const next = process.argv[modelIndex + 1]
+  const model = next && !next.startsWith('--') ? next : undefined
+
+  const profileIndex = process.argv.indexOf('--profile')
+  const profile = profileIndex !== -1 ? process.argv[profileIndex + 1] : undefined
+
+  return { profile, model }
+}
+
 async function setCcEngine(workDir: string, profile?: string, engine?: string): Promise<void> {
   const targetFile = join(workDir, LOCAL_CONFIG_FILENAME)
   const rawConfig = loadRawConfig(targetFile)
@@ -723,20 +751,20 @@ async function setCcEngine(workDir: string, profile?: string, engine?: string): 
     const currentEngine = (rawConfig.profiles[targetProfile] as ProfileConfig).ccEngine || 'claude'
     console.log(`当前 profile [${targetProfile}] 的 ccEngine 设置为: ${currentEngine}`)
     console.log('')
-    console.log('用法: claudetalk --setcc <claude|codefuse|codefuse-cc> --profile <name>')
-    console.log('示例: claudetalk --setcc codefuse --profile default')
+    console.log('用法: claudetalk --setcc <claude|codefuse|codefuse-cc|codefuse-cx|codefuse-cf> --profile <name>')
+    console.log('示例: claudetalk --setcc codefuse-cf --profile default')
     process.exit(0)
   }
 
   // 验证 engine 值
-  const validEngines = ['claude', 'codefuse', 'codefuse-cc']
+  const validEngines = ['claude', 'codefuse', 'codefuse-cc', 'codefuse-cx', 'codefuse-cf']
   if (!validEngines.includes(engine.toLowerCase())) {
     console.error(`❌ 无效的 ccEngine 值: ${engine}`)
     console.error(`可选值: ${validEngines.join(', ')}`)
     process.exit(1)
   }
 
-  const normalizedEngine = engine.toLowerCase() as 'claude' | 'codefuse' | 'codefuse-cc'
+  const normalizedEngine = engine.toLowerCase() as 'claude' | 'codefuse' | 'codefuse-cc' | 'codefuse-cx' | 'codefuse-cf'
 
   // 更新配置
   rawConfig.profiles[targetProfile] = {
@@ -746,6 +774,56 @@ async function setCcEngine(workDir: string, profile?: string, engine?: string): 
 
   saveRawConfig(rawConfig, targetFile)
   console.log(`✅ 已将 profile [${targetProfile}] 的 ccEngine 设置为: ${normalizedEngine}`)
+  console.log('')
+  console.log('重启 claudetalk 后生效。')
+}
+
+async function setCcModel(workDir: string, profile?: string, model?: string): Promise<void> {
+  const targetFile = join(workDir, LOCAL_CONFIG_FILENAME)
+  const rawConfig = loadRawConfig(targetFile)
+
+  if (!rawConfig || !rawConfig.profiles) {
+    console.error('❌ 未找到配置文件，请先运行 claudetalk --setup 进行配置。')
+    process.exit(1)
+  }
+
+  let targetProfile = profile
+  const profileNames = Object.keys(rawConfig.profiles)
+
+  if (!targetProfile) {
+    if (profileNames.includes('default')) {
+      targetProfile = 'default'
+    } else if (profileNames.length === 1) {
+      targetProfile = profileNames[0]
+    } else {
+      console.error('❌ 请通过 --profile 指定要设置的角色名称。')
+      console.error(`可用的 profile: ${profileNames.join(', ')}`)
+      process.exit(1)
+    }
+  }
+
+  if (!rawConfig.profiles[targetProfile]) {
+    console.error(`❌ 未找到名为 [${targetProfile}] 的 profile 配置。`)
+    console.error(`可用的 profile: ${profileNames.join(', ')}`)
+    process.exit(1)
+  }
+
+  const profileConfig = rawConfig.profiles[targetProfile] as ProfileConfig
+  if (!model) {
+    console.log(`当前 profile [${targetProfile}] 的 ccModel 设置为: ${profileConfig.ccModel || '(未设置，使用引擎默认模型)'}`)
+    console.log('')
+    console.log('用法: claudetalk --setccmodel <model> --profile <name>')
+    console.log('示例: claudetalk --setccmodel ling --profile default')
+    process.exit(0)
+  }
+
+  rawConfig.profiles[targetProfile] = {
+    ...profileConfig,
+    ccModel: model,
+  }
+
+  saveRawConfig(rawConfig, targetFile)
+  console.log(`✅ 已将 profile [${targetProfile}] 的 ccModel 设置为: ${model}`)
   console.log('')
   console.log('重启 claudetalk 后生效。')
 }
@@ -768,8 +846,9 @@ ClaudeTalk - 通过钉钉/Discord 机器人与 Claude Code 对话
   claudetalk --setup --profile <name>                  配置当前目录指定角色（交互式）
   claudetalk --setup auto                              自动配置多个角色（根据 ~/.claudetalk/agent_auto_config.json）
   claudetalk --setup edit                              编辑已有角色配置（支持修改 profile 名称）
-  claudetalk --setcc <claude|codefuse|codefuse-cc>                    设置 Claude 引擎
-  claudetalk --setcc <claude|codefuse|codefuse-cc> --profile <name>   设置指定角色的 Claude 引擎
+  claudetalk --setcc <claude|codefuse|codefuse-cc|codefuse-cx|codefuse-cf>                    设置 Claude 引擎
+  claudetalk --setcc <claude|codefuse|codefuse-cc|codefuse-cx|codefuse-cf> --profile <name>   设置指定角色的 Claude 引擎
+  claudetalk --setccmodel <model> --profile <name>                                            设置指定角色的引擎模型
   claudetalk --help                                    显示帮助信息
 
 默认角色规则:
@@ -830,6 +909,13 @@ ClaudeTalk - 通过钉钉/Discord 机器人与 Claude Code 对话
   if (process.argv.includes('--setcc')) {
     const { profile: setccProfile, engine } = parseSetccArg()
     await setCcEngine(workDir, setccProfile ?? profile, engine)
+    process.exit(0)
+  }
+
+  // --setccmodel: 设置 ccModel
+  if (process.argv.includes('--setccmodel')) {
+    const { profile: setccModelProfile, model } = parseSetccModelArg()
+    await setCcModel(workDir, setccModelProfile ?? profile, model)
     process.exit(0)
   }
 
