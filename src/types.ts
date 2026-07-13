@@ -140,6 +140,11 @@ export interface DingTalkInboundCallback {
       content: { text: string };
     };
   };
+  /** Markdown 消息内容 */
+  markdown?: {
+    title?: string;
+    text?: string;
+  };
   /** 会话 ID */
   conversationId: string;
   /** 发送者 ID */

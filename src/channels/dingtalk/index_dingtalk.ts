@@ -891,6 +891,8 @@ export class DingTalkClient implements Channel {
     let messageText = '';
     if (callback.text?.content) {
       messageText = callback.text.content.trim();
+    } else if (callback.markdown?.text) {
+      messageText = callback.markdown.text.trim();
     } else if (callback.msgtype === 'richText' && callback.content) {
       try {
         const parsed = JSON.parse(callback.content);
@@ -920,7 +922,7 @@ export class DingTalkClient implements Channel {
     }
 
     if (!messageText.trim()) {
-      this.logger('Empty message content, ignoring');
+      this.logger(`Empty message content after parsing; agent processing was not triggered. ${this.describeInboundCallback(callback)}`);
       return;
     }
 
@@ -965,6 +967,17 @@ export class DingTalkClient implements Channel {
       };
       await this.channelMessageHandler(context, messageText);
     }
+  }
+
+  private describeInboundCallback(callback: DingTalkInboundCallback): string {
+    const keys = Object.keys(callback).sort().join(',') || '(none)';
+    return [
+      `msgtype=${callback.msgtype || '(missing)'}`,
+      `keys=${keys}`,
+      `hasTextContent=${Boolean(callback.text?.content)}`,
+      `hasMarkdownText=${Boolean(callback.markdown?.text)}`,
+      `hasContent=${Boolean(callback.content)}`,
+    ].join(', ');
   }
 
   /**

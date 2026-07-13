@@ -116,6 +116,7 @@ export class WebhookServer {
       senderId?: string
       senderStaffId?: string
       text?: { content?: string }
+      markdown?: { text?: string; title?: string }
       content?: string
       msgtype?: string
     }
@@ -130,8 +131,9 @@ export class WebhookServer {
       return
     }
 
-    const messageText = callback.text?.content?.trim() || callback.content?.trim() || ''
+    const messageText = this.extractMessageText(callback)
     if (!messageText) {
+      this.logger(`[WebhookServer] Empty message content after parsing; agent processing was not triggered. ${this.describeCallback(callback)}`)
       res.writeHead(200, { 'Content-Type': 'text/plain' })
       res.end('OK')
       this.dumpOutgoingResponse(200, 'OK')
@@ -160,5 +162,34 @@ export class WebhookServer {
         this.logger(`[WebhookServer] Handler error: ${err}`)
       })
     }
+  }
+
+  private extractMessageText(callback: {
+    text?: { content?: string }
+    markdown?: { text?: string }
+    content?: string
+  }): string {
+    return (
+      callback.text?.content?.trim() ||
+      callback.markdown?.text?.trim() ||
+      callback.content?.trim() ||
+      ''
+    )
+  }
+
+  private describeCallback(callback: {
+    text?: { content?: string }
+    markdown?: { text?: string; title?: string }
+    content?: string
+    msgtype?: string
+  }): string {
+    const keys = Object.keys(callback).sort().join(',') || '(none)'
+    return [
+      `msgtype=${callback.msgtype || '(missing)'}`,
+      `keys=${keys}`,
+      `hasTextContent=${Boolean(callback.text?.content)}`,
+      `hasMarkdownText=${Boolean(callback.markdown?.text)}`,
+      `hasContent=${Boolean(callback.content)}`,
+    ].join(', ')
   }
 }

@@ -24,6 +24,7 @@ interface IncomingMessagePayload {
   senderId?: string
   senderStaffId?: string
   text?: { content?: string }
+  markdown?: { text?: string; title?: string }
   content?: string
   msgtype?: string
 }
@@ -199,9 +200,9 @@ export class WebhookWebsocketClient {
   }
 
   private async processPayload(callback: IncomingMessagePayload): Promise<void> {
-    const messageText = callback.text?.content?.trim() || callback.content?.trim() || ''
+    const messageText = this.extractMessageText(callback)
     if (!messageText) {
-      this.logger(`[WebhookWebsocketClient] Payload ignored: no text.content/content field found. payload=${JSON.stringify(callback).substring(0, 500)}`)
+      this.logger(`[WebhookWebsocketClient] Empty message content after parsing; agent processing was not triggered. ${this.describePayload(callback)}, payload=${JSON.stringify(callback).substring(0, 500)}`)
       return
     }
 
@@ -220,6 +221,26 @@ export class WebhookWebsocketClient {
 
     await this.messageHandler?.(context, messageText)
     this.sendJson({ type: 'ack', conversationId, timestamp: Date.now() })
+  }
+
+  private extractMessageText(callback: IncomingMessagePayload): string {
+    return (
+      callback.text?.content?.trim() ||
+      callback.markdown?.text?.trim() ||
+      callback.content?.trim() ||
+      ''
+    )
+  }
+
+  private describePayload(callback: IncomingMessagePayload): string {
+    const keys = Object.keys(callback).sort().join(',') || '(none)'
+    return [
+      `msgtype=${callback.msgtype || '(missing)'}`,
+      `keys=${keys}`,
+      `hasTextContent=${Boolean(callback.text?.content)}`,
+      `hasMarkdownText=${Boolean(callback.markdown?.text)}`,
+      `hasContent=${Boolean(callback.content)}`,
+    ].join(', ')
   }
 
   private logFrameHint(parsed: unknown): void {
