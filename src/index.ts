@@ -17,6 +17,7 @@ export interface StartBotOptions {
 const RESET_COMMANDS = new Set(['新会话', '清空记忆', '/new', '/reset'])
 const HELP_COMMANDS = new Set(['/help', '帮助'])
 const AGENT_START_ACK = '👍 收到，正在处理...'
+const MAX_USER_VISIBLE_ERROR_BYTES = 4000
 const BOT_REQUEST_RESPONSE_FORMAT_INSTRUCTION = [
   '',
   '---',
@@ -58,6 +59,30 @@ function shouldUseBotRequestResponseFormat(context: ChannelMessageContext, confi
 
 function appendBotRequestResponseFormatInstruction(content: string): string {
   return `${content.trimEnd()}${BOT_REQUEST_RESPONSE_FORMAT_INSTRUCTION}`
+}
+
+function toUserVisibleError(error: unknown): string {
+  const rawMessage = error instanceof Error ? error.message : String(error)
+  const firstLine = rawMessage.split(/\r?\n/, 1)[0] || rawMessage
+  const detail = truncateUtf8(firstLine, MAX_USER_VISIBLE_ERROR_BYTES)
+  const suffix = Buffer.byteLength(firstLine, 'utf8') > MAX_USER_VISIBLE_ERROR_BYTES
+    ? '\n\n详细错误过长，已写入本地 ClaudeTalk 日志。'
+    : '\n\n详细错误请查看本地 ClaudeTalk 日志。'
+  return `${detail}${suffix}`
+}
+
+function truncateUtf8(content: string, maxBytes: number): string {
+  if (Buffer.byteLength(content, 'utf8') <= maxBytes) return content
+
+  let result = ''
+  let bytes = 0
+  for (const char of content) {
+    const charBytes = Buffer.byteLength(char, 'utf8')
+    if (bytes + charBytes > maxBytes) break
+    result += char
+    bytes += charBytes
+  }
+  return `${result}...`
 }
 
 /**
@@ -252,7 +277,7 @@ export async function startBot(options: StartBotOptions): Promise<void> {
       }
     } catch (error) {
       logger(`[ERROR] ${error}`)
-      const errorText = `处理消息时出错: ${error instanceof Error ? error.message : String(error)}`
+      const errorText = `处理消息时出错: ${toUserVisibleError(error)}`
       await channel.sendMessage(context.conversationId, errorText, context.isGroup, context.source).catch(() => {})
     }
   })

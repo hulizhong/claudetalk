@@ -6,6 +6,13 @@ export interface WebhookClientConfig {
 }
 
 const SEPARATOR = '════════════════════════════════════════════════════════════════════════════════'
+const MAX_DINGTALK_BODY_BYTES = 20000
+const MAX_DINGTALK_TEXT_BYTES = 8000
+
+interface DingTalkWebhookResponse {
+  errcode?: number
+  errmsg?: string
+}
 
 function signRequest(secret: string): { timestamp: string; sign: string } {
   const timestamp = Date.now().toString()
@@ -29,8 +36,15 @@ export class WebhookClient {
   async postToWebhooks(content: string): Promise<void> {
     if (this.webhookUrls.length === 0) return
 
+    const chunks = splitTextByUtf8Bytes(content, MAX_DINGTALK_TEXT_BYTES)
+    if (chunks.length > 1) {
+      this.logger(
+        `[WebhookClient] Content is too large for one DingTalk webhook message; split into ${chunks.length} chunks`
+      )
+    }
+
     const results = await Promise.allSettled(
-      this.webhookUrls.map((url) => this.postToSingleWebhook(url, content))
+      this.webhookUrls.map((url) => this.postChunksToSingleWebhook(url, chunks))
     )
 
     for (let i = 0; i < results.length; i++) {
@@ -38,6 +52,15 @@ export class WebhookClient {
       if (result.status === 'rejected') {
         this.logger(`[WebhookClient] POST to webhook[${i}] failed: ${result.reason}`)
       }
+    }
+  }
+
+  private async postChunksToSingleWebhook(webhookUrl: string, chunks: string[]): Promise<void> {
+    for (let i = 0; i < chunks.length; i++) {
+      const content = chunks.length === 1
+        ? chunks[i]
+        : `[${i + 1}/${chunks.length}]\n${chunks[i]}`
+      await this.postToSingleWebhook(webhookUrl, content)
     }
   }
 
@@ -50,6 +73,10 @@ export class WebhookClient {
     }
 
     const reqBody = JSON.stringify({ msgtype: 'text', text: { content } })
+    const reqBodyBytes = Buffer.byteLength(reqBody, 'utf8')
+    if (reqBodyBytes > MAX_DINGTALK_BODY_BYTES) {
+      throw new Error(`DingTalk webhook request body too large: ${reqBodyBytes} bytes`)
+    }
     const reqHeaders = { 'Content-Type': 'application/json' }
 
     this.dumpOutgoingRequest(url, reqHeaders, reqBody)
@@ -66,6 +93,11 @@ export class WebhookClient {
 
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}: ${resBody}`)
+    }
+
+    const parsed = parseDingTalkWebhookResponse(resBody)
+    if (parsed && parsed.errcode !== undefined && parsed.errcode !== 0) {
+      throw new Error(`DingTalk webhook errcode=${parsed.errcode}: ${parsed.errmsg || resBody}`)
     }
   }
 
@@ -100,4 +132,43 @@ export class WebhookClient {
     lines.push(SEPARATOR)
     this.logger(lines.join('\n'))
   }
+}
+
+function parseDingTalkWebhookResponse(body: string): DingTalkWebhookResponse | null {
+  if (!body.trim()) return null
+  try {
+    const parsed = JSON.parse(body) as DingTalkWebhookResponse
+    if (typeof parsed === 'object' && parsed !== null) return parsed
+  } catch {
+    return null
+  }
+  return null
+}
+
+function splitTextByUtf8Bytes(content: string, maxBytes: number): string[] {
+  if (Buffer.byteLength(content, 'utf8') <= maxBytes) return [content]
+
+  const chunks: string[] = []
+  let current = ''
+  let currentBytes = 0
+
+  for (const char of content) {
+    const charBytes = Buffer.byteLength(char, 'utf8')
+    if (current && currentBytes + charBytes > maxBytes) {
+      chunks.push(current)
+      current = ''
+      currentBytes = 0
+    }
+
+    if (charBytes > maxBytes) {
+      chunks.push(char)
+      continue
+    }
+
+    current += char
+    currentBytes += charBytes
+  }
+
+  if (current) chunks.push(current)
+  return chunks
 }

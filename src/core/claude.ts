@@ -46,6 +46,8 @@ interface ConversationHistoryEntry {
 
 const MAX_CODEFUSE_HISTORY_MESSAGES = 12
 const MAX_CODEFUSE_HISTORY_CHARS = 12000
+const SESSION_TIMEOUT_MS = 2 * 60 * 60 * 1000
+const AGENT_PROCESS_TIMEOUT_MS = SESSION_TIMEOUT_MS
 
 export interface SessionEntry {
   sessionId: string
@@ -121,6 +123,53 @@ function getSessionMap(workDir: string): Map<string, SessionEntry> {
   return sessionMapCache.get(workDir)!
 }
 
+function isSessionExpired(entry: SessionEntry, now = Date.now()): boolean {
+  return !Number.isFinite(entry.lastActiveAt) || now - entry.lastActiveAt > SESSION_TIMEOUT_MS
+}
+
+function getActiveSessionEntry(
+  workDir: string,
+  sessionMap: Map<string, SessionEntry>,
+  sessionKey: string,
+  logger: (msg: string) => void = log
+): SessionEntry | undefined {
+  const entry = sessionMap.get(sessionKey)
+  if (!entry) return undefined
+
+  if (isSessionExpired(entry)) {
+    logger(`[session] Session expired after ${SESSION_TIMEOUT_MS}ms, clearing: conversationId=${entry.conversationId}, channel=${entry.channel}`)
+    sessionMap.delete(sessionKey)
+    saveSessionMap(workDir, sessionMap)
+    return undefined
+  }
+
+  return entry
+}
+
+function getSessionKeysToClear(
+  sessionMap: Map<string, SessionEntry>,
+  conversationId: string,
+  workDir: string,
+  profile?: string,
+  channel?: ChannelType
+): string[] {
+  const keys = new Set<string>()
+  keys.add(getSessionKey(conversationId, workDir, profile, channel))
+  keys.add(getSessionKey(conversationId, workDir, profile))
+  keys.add(getSessionKey(conversationId, workDir))
+
+  for (const [key, entry] of sessionMap) {
+    if (entry.conversationId !== conversationId) continue
+    const parts = key.split('|')
+    if (parts[1] !== workDir) continue
+    if (profile && parts[2] && parts[2] !== profile) continue
+    if (channel && entry.channel && entry.channel !== channel) continue
+    keys.add(key)
+  }
+
+  return [...keys]
+}
+
 /**
  * 生成 session key
  * 格式：conversationId|workDir|profile|channel
@@ -148,10 +197,14 @@ export function clearSession(
   channel?: ChannelType
 ): boolean {
   const sessionMap = getSessionMap(workDir)
-  const sessionKey = getSessionKey(conversationId, workDir, profile, channel)
-  const hadSession = sessionMap.has(sessionKey)
+  const keysToClear = getSessionKeysToClear(sessionMap, conversationId, workDir, profile, channel)
+  let hadSession = false
+  for (const key of keysToClear) {
+    if (!sessionMap.has(key)) continue
+    hadSession = true
+    sessionMap.delete(key)
+  }
   if (hadSession) {
-    sessionMap.delete(sessionKey)
     saveSessionMap(workDir, sessionMap)
   }
   return hadSession
@@ -169,7 +222,7 @@ export function getRealtimeOptions(
 ): RealtimeOutputOptions {
   const sessionMap = getSessionMap(workDir)
   const sessionKey = getSessionKey(conversationId, workDir, profile, channel)
-  const entry = sessionMap.get(sessionKey)
+  const entry = getActiveSessionEntry(workDir, sessionMap, sessionKey)
   return entry?.realtimeOptions ?? { ...DEFAULT_REALTIME_OPTIONS }
 }
 
@@ -186,7 +239,7 @@ export function updateRealtimeOptions(
 ): RealtimeOutputOptions {
   const sessionMap = getSessionMap(workDir)
   const sessionKey = getSessionKey(conversationId, workDir, profile, channel)
-  const entry = sessionMap.get(sessionKey)
+  const entry = getActiveSessionEntry(workDir, sessionMap, sessionKey)
 
   const currentOptions = entry?.realtimeOptions ?? { ...DEFAULT_REALTIME_OPTIONS }
   const newOptions: RealtimeOutputOptions = {
@@ -228,6 +281,7 @@ export function findLastActivePrivateSession(
   const sessionMap = getSessionMap(workDir)
   let latestEntry: SessionEntry | null = null
   for (const [key, entry] of sessionMap) {
+    if (isSessionExpired(entry)) continue
     const parts = key.split('|')
     if (parts[1] !== workDir) continue
     if (entry.isGroup) continue
@@ -583,7 +637,7 @@ export async function callClaude(options: CallClaudeOptions): Promise<string> {
   const logger = createLogger(profile)
   const sessionMap = getSessionMap(workDir)
   const sessionKey = getSessionKey(conversationId, workDir, profile, channel)
-  const existingEntry = sessionMap.get(sessionKey)
+  const existingEntry = getActiveSessionEntry(workDir, sessionMap, sessionKey, logger)
   const existingSessionId = existingEntry?.sessionId
 
   const currentConfig = loadConfig(workDir, profile)
@@ -699,6 +753,17 @@ export async function callClaude(options: CallClaudeOptions): Promise<string> {
       env: { ...process.env },
       shell: process.platform === 'win32',
     })
+    let timedOut = false
+    let forceKillTimer: ReturnType<typeof setTimeout> | null = null
+    const processTimeout = setTimeout(() => {
+      timedOut = true
+      logger(`[claude] Agent process exceeded ${AGENT_PROCESS_TIMEOUT_MS}ms, terminating: command=${ccCommand}, conversationId=${conversationId}`)
+      child.kill('SIGTERM')
+      forceKillTimer = setTimeout(() => {
+        logger(`[claude] Agent process did not exit after SIGTERM, killing: command=${ccCommand}, conversationId=${conversationId}`)
+        child.kill('SIGKILL')
+      }, 5000)
+    }, AGENT_PROCESS_TIMEOUT_MS)
 
     let stdout = ''
     let stderr = ''
@@ -810,7 +875,12 @@ export async function callClaude(options: CallClaudeOptions): Promise<string> {
     }
     child.stdin.end()
 
-    child.on('close', (code: number | null) => {
+    child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
+      clearTimeout(processTimeout)
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer)
+        forceKillTimer = null
+      }
       const cleanupCxLastMessageFile = () => {
         if (!cxLastMessageFile || !existsSync(cxLastMessageFile)) return
         try {
@@ -818,6 +888,12 @@ export async function callClaude(options: CallClaudeOptions): Promise<string> {
         } catch (error) {
           logger(`[claude] Failed to remove Codex last-message file ${cxLastMessageFile}: ${error}`)
         }
+      }
+
+      if (timedOut) {
+        cleanupCxLastMessageFile()
+        reject(new Error(`Agent process timed out after ${AGENT_PROCESS_TIMEOUT_MS}ms and was terminated. signal=${signal || '(none)'}, stdout: ${stdout || '(empty)'}, stderr: ${stderr || '(empty)'}`))
+        return
       }
 
       if (code !== 0) {
@@ -990,6 +1066,11 @@ export async function callClaude(options: CallClaudeOptions): Promise<string> {
     })
 
     child.on('error', (error: Error) => {
+      clearTimeout(processTimeout)
+      if (forceKillTimer) {
+        clearTimeout(forceKillTimer)
+        forceKillTimer = null
+      }
       logger(`[claude] Spawn error: ${error.message}`)
       reject(error)
     })

@@ -440,36 +440,73 @@ async function interactiveSetup(workDir: string, profile?: string): Promise<void
 
   console.log('')
   console.log(`🔑 ${descriptor.label}配置`)
-  if (descriptor.configFields.some(f => f.hint)) {
-    console.log(`   ${descriptor.configFields.find(f => f.hint)?.hint}`)
-  }
+  if (channelType === 'dingtalk') {
+    console.log('   钉钉 Stream 机器人用于接收钉钉应用机器人消息；不启用时可仅使用 Webhook 入站通道。')
+    const existingClientId = existingChannelConfig.DINGTALK_CLIENT_ID || ''
+    const existingClientSecret = existingChannelConfig.DINGTALK_CLIENT_SECRET || ''
+    const hasExistingStreamConfig = Boolean(existingClientId && existingClientSecret)
+    const defaultStreamAnswer = hasExistingStreamConfig ? 'y' : 'n'
+    const enableStreamInput = await promptInput(`是否启用钉钉 Stream 机器人？(y/N) [${defaultStreamAnswer}]: `)
+    const enableStream = (enableStreamInput || defaultStreamAnswer).toLowerCase() === 'y'
 
-  for (const field of descriptor.configFields) {
-    const existingValue = existingChannelConfig[field.key]
-    let prompt: string
-    if (existingValue) {
-      const displayValue = field.secret
-        ? `${existingValue.substring(0, 4)}****`
-        : existingValue
-      prompt = `${field.label} [${displayValue}]: `
-    } else {
-      prompt = `${field.label}: `
-    }
+    if (enableStream) {
+      let clientId = ''
+      let clientSecret = ''
+      while (true) {
+        const clientIdInput = await promptInput(
+          existingClientId
+            ? `DINGTALK_CLIENT_ID (AppKey) [${existingClientId.substring(0, 4)}****]: `
+            : 'DINGTALK_CLIENT_ID (AppKey): '
+        )
+        clientId = clientIdInput || existingClientId
 
-    let inputValue = ''
-    let finalValue = ''
-    while (true) {
-      inputValue = await promptInput(prompt)
-      finalValue = inputValue || existingValue || ''
-      if (field.required && !finalValue) {
-        console.error(`❌ ${field.label} 不能为空，请重新输入`)
-        continue
+        const clientSecretInput = await promptInput(
+          existingClientSecret
+            ? `DINGTALK_CLIENT_SECRET (AppSecret) [${existingClientSecret.substring(0, 4)}****]: `
+            : 'DINGTALK_CLIENT_SECRET (AppSecret): '
+        )
+        clientSecret = clientSecretInput || existingClientSecret
+        if (clientId && clientSecret) break
+        console.error('❌ 启用钉钉 Stream 机器人时，AppKey 和 AppSecret 都不能为空')
       }
-      break
+
+      channelConfig.DINGTALK_CLIENT_ID = clientId
+      channelConfig.DINGTALK_CLIENT_SECRET = clientSecret
+    } else {
+      console.log('⚠️  未启用钉钉 Stream 机器人，本 profile 将不保存 Stream 凭证')
+    }
+  } else {
+    if (descriptor.configFields.some(f => f.hint)) {
+      console.log(`   ${descriptor.configFields.find(f => f.hint)?.hint}`)
     }
 
-    if (finalValue) {
-      channelConfig[field.key] = finalValue
+    for (const field of descriptor.configFields) {
+      const existingValue = existingChannelConfig[field.key]
+      let prompt: string
+      if (existingValue) {
+        const displayValue = field.secret
+          ? `${existingValue.substring(0, 4)}****`
+          : existingValue
+        prompt = `${field.label} [${displayValue}]: `
+      } else {
+        prompt = `${field.label}: `
+      }
+
+      let inputValue = ''
+      let finalValue = ''
+      while (true) {
+        inputValue = await promptInput(prompt)
+        finalValue = inputValue || existingValue || ''
+        if (field.required && !finalValue) {
+          console.error(`❌ ${field.label} 不能为空，请重新输入`)
+          continue
+        }
+        break
+      }
+
+      if (finalValue) {
+        channelConfig[field.key] = finalValue
+      }
     }
   }
 
