@@ -660,10 +660,12 @@ export async function callClaude(options: CallClaudeOptions): Promise<string> {
   const cxLastMessageFile = needsCxFlag
     ? join(tmpdir(), `claudetalk-cx-last-message-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`)
     : undefined
+  const codefuseGlobalArgs = isCodefuse ? ['--skip-update'] : []
   const args = needsCxFlag
-    ? ['--cx', 'exec', '--output-last-message', cxLastMessageFile as string, '--dangerously-bypass-approvals-and-sandbox']
+    ? [...codefuseGlobalArgs, '--cx', 'exec', '--output-last-message', cxLastMessageFile as string, '--dangerously-bypass-approvals-and-sandbox']
     : isCodefuse
     ? [
+        ...codefuseGlobalArgs,
         ...(needsCcFlag ? ['--cc'] : []),
         ...(needsCfFlag ? ['--cf'] : []),
         ...(ccModel ? ['-m', ccModel] : []),
